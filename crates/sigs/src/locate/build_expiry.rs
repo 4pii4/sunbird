@@ -207,7 +207,7 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<Located> {
          at,
          len,
          ..
-      }) => Some((*reg, at + usize::from(*len))),
+      }) if full_width_zero(ix, *at, usize::from(*len)) => Some((*reg, at + usize::from(*len))),
       _ => None,
    };
    let ctx = TailCtx {
@@ -330,14 +330,14 @@ fn tail(
    };
    let after = steps.get(at + 1..)?;
    let ret = after.iter().position(|step| step.op == Op::Ret)?;
-   let body = match after[..ret] {
-      ref slice
-         if ctx.frame > 0
-            && slice.last().is_some_and(|s| ctx.ix.image.read(s.at, 1) == Some(&[0x5D][..])) =>
-      {
-         &slice[..slice.len() - 1]
-      },
-      ref slice => slice,
+   let has_pop = ctx.frame > 0
+      && after[..ret]
+         .last()
+         .is_some_and(|s| ctx.ix.image.read(s.at, 1) == Some(&[0x5D][..]));
+   let body = if has_pop {
+      &after[..ret - 1]
+   } else {
+      &after[..ret]
    };
    let moves_slot = body
       .iter()
@@ -345,11 +345,28 @@ fn tail(
    if body.len() > 1 || !moves_slot {
       return None;
    }
-   let site = if ctx.frame > 0 && site.is_none() {
-      Some(steps[ctx.frame - 1].at + usize::from(steps[ctx.frame - 1].len))
-   } else {
-      site
+   let site = match (ctx.frame > 0, has_pop, site) {
+      (true, true, None) => Some(steps[ctx.frame - 1].at + usize::from(steps[ctx.frame - 1].len)),
+      (true, false, Some(_)) => return None,
+      _ => site,
    };
    let end = after[ret].at + usize::from(after[ret].len);
    Some((site, steps[start].at, end - steps[start].at))
+}
+
+/// Ensures an `Op::Imm { value: 0 }` writes the full 32/64-bit register,
+/// rejecting x86 8-bit and 16-bit partial-register zeroing (`xor al, al`, etc.).
+fn full_width_zero(ix: &Index<'_>, at: usize, len: usize) -> bool {
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return true;
+   }
+   let Some(bytes) = ix.image.read(at, len) else {
+      return false;
+   };
+   let op = match bytes.first().copied() {
+      Some(0x66) => return false,
+      Some(b) if (0x40..=0x4f).contains(&b) => bytes.get(1).copied(),
+      b => b,
+   };
+   matches!(op, Some(0x31 | 0x33 | 0xb8..=0xbf | 0xc7))
 }
