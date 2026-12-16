@@ -261,7 +261,7 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
 });
 pub static BUILD_DATE: Locator<String> =
    Locator::new("locate::build_date", |ix| locate::build_date(ix.image));
-pub static BUILD_EXPIRY: Locator<BuildExpiry> =
+pub static BUILD_EXPIRY: Locator<Vec<BuildExpiry>> =
    Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
 pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
 #[cfg(any(x86_desktop, arm64_desktop))]
