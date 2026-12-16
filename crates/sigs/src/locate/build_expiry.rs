@@ -45,6 +45,32 @@ pub struct BuildExpiry {
    pub len:   usize,
 }
 
+#[derive(Clone, Copy)]
+enum Form {
+   Sret,
+   InRegister,
+}
+
+struct Located {
+   entry: BuildExpiry,
+   form:  Form,
+}
+
+#[derive(Clone, Copy)]
+enum ZeroProof {
+   Proven,
+   EntryZero,
+}
+
+struct TailCtx<'a> {
+   ix:         &'a Index<'a>,
+   steps:      &'a [Step],
+   slot:       u8,
+   zero:       Option<u8>,
+   frame:      usize,
+   entry_zero: Option<(u8, usize)>,
+}
+
 /// Finds [`BuildExpiry`] among what the functions panicking in
 /// `build_expiry.rs` call, two calls deep.
 ///
@@ -91,15 +117,14 @@ pub fn state(ix: &Index<'_>) -> Found<Vec<BuildExpiry>> {
    let mut sret_count = 0usize;
    let mut reg_count = 0usize;
    for func in &candidates {
-      let Some((entry, is_sret)) = expiry(ix, func) else {
+      let Some(located) = expiry(ix, func) else {
          return Err(format!("build expiry state: failed to match tail at {:#x}", func.start));
       };
-      if is_sret {
-         sret_count += 1;
-      } else {
-         reg_count += 1;
+      match located.form {
+         Form::Sret => sret_count += 1,
+         Form::InRegister => reg_count += 1,
       }
-      found.push(entry);
+      found.push(located.entry);
    }
    match (found.len(), sret_count, reg_count) {
       (1, _, _) | (2, 1, 1) => Ok(found),
@@ -140,13 +165,13 @@ fn holds(steps: &[Step], want: u64) -> bool {
    })
 }
 
-fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<(BuildExpiry, bool)> {
+fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<Located> {
    let steps = func.steps();
    if !holds(&steps, EXPIRY) || !holds(&steps, NAG) {
       return None;
    }
    let slot = ix.isa.slot()?;
-   let mut tails: Vec<(usize, bool)> = Vec::new();
+   let mut proven_tails = Vec::new();
    flow::walk(ix.isa, &steps, |at, step, regs| {
       let zero = match step.op {
          Op::Store {
@@ -165,7 +190,7 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<(BuildExpiry, bool)> {
          _ => false,
       };
       if zero {
-         tails.push((at, true));
+         proven_tails.push(at);
       }
    });
    let zero = ix.isa.zero();
@@ -185,11 +210,18 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<(BuildExpiry, bool)> {
       }) => Some((*reg, at + usize::from(*len))),
       _ => None,
    };
-   if tails.is_empty()
-      && let Some((zreg, _)) = entry_zero
-   {
-      for (at, step) in steps.iter().enumerate() {
-         if matches!(
+   let ctx = TailCtx {
+      ix,
+      steps: &steps,
+      slot,
+      zero,
+      frame,
+      entry_zero,
+   };
+   let entry_zero_tail = || {
+      let (zreg, _) = entry_zero?;
+      steps.iter().enumerate().find_map(|(at, step)| {
+         matches!(
             step.op,
             Op::Store {
                value: Value::Reg(stored),
@@ -197,11 +229,11 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<(BuildExpiry, bool)> {
                offset: 0,
                size: 4,
             } if base == slot && stored == zreg
-         ) {
-            tails.push((at, false));
-         }
-      }
-   }
+         )
+         .then(|| tail(&ctx, at, ZeroProof::EntryZero))
+         .flatten()
+      })
+   };
    let in_register = || {
       if frame > 0 {
          let site = steps[frame - 1].at + usize::from(steps[frame - 1].len);
@@ -220,95 +252,101 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<(BuildExpiry, bool)> {
             .then(|| (None, pair[0].at, usize::from(pair[0].len) + usize::from(pair[1].len)))
       })
    };
-   if let Some((site, tail, len)) = tails
+   if let Some((site, tail, len)) = proven_tails
       .into_iter()
-      .find_map(|(at, proven)| tail(ix, &steps, at, proven, slot, zero, frame, entry_zero))
+      .find_map(|at| tail(&ctx, at, ZeroProof::Proven))
+      .or_else(entry_zero_tail)
    {
-      return Some((
-         BuildExpiry {
+      return Some(Located {
+         entry: BuildExpiry {
             state: site.unwrap_or(func.start),
             tail,
             len,
          },
-         true,
-      ));
+         form:  Form::Sret,
+      });
    }
    in_register().map(|(site, tail, len)| {
-      (
-         BuildExpiry {
+      Located {
+         entry: BuildExpiry {
             state: site.unwrap_or(func.start),
             tail,
             len,
          },
-         false,
-      )
+         form:  Form::InRegister,
+      }
    })
 }
 
-/// The tail around the zero store at `steps[at]`: the zeroing of its register
-/// right before it unless it stores the zero register, then nothing but
-/// moving the slot into the return register until the return. With a branch
-/// right before it and no other control flow ahead of that, the entry falls
-/// through to it with the register zeroed, so the tail is written over the
-/// branch, the site returned first. When `proven` is false (entry-zero
-/// fallback), only the site right after `entry_zero` is used.
-#[expect(clippy::too_many_arguments)]
+/// The tail around the zero store at `ctx.steps[at]`: the zeroing of its
+/// register right before it unless it stores the zero register, then nothing
+/// but moving the slot into the return register until the return. With a
+/// branch right before it and no other control flow ahead of that, the entry
+/// falls through to it with the register zeroed, so the tail is written over
+/// the branch, the site returned first. When `proof` is
+/// [`ZeroProof::EntryZero`], only the site right after `entry_zero` is used.
 fn tail(
-   ix: &Index<'_>,
-   steps: &[Step],
+   ctx: &TailCtx<'_>,
    at: usize,
-   proven: bool,
-   slot: u8,
-   zero: Option<u8>,
-   frame: usize,
-   entry_zero: Option<(u8, usize)>,
+   proof: ZeroProof,
 ) -> Option<(Option<usize>, usize, usize)> {
+   let steps = ctx.steps;
    let straight = |head: &[Step]| {
       !head
          .iter()
          .any(|step| matches!(step.op, Op::Branch(_) | Op::Jump(_) | Op::Call(_) | Op::Ret))
    };
-   let (site, start) = if proven {
-      match (at.checked_sub(1).map(|before| steps[before].op), steps[at].op) {
-         (_, Op::Store { value: Value::Imm(0), .. }) => (None, at),
-         (_, Op::Store { value: Value::Reg(stored), .. }) if zero == Some(stored) => (None, at),
-         (Some(Op::Imm { reg, value: 0 }), Op::Store { value: Value::Reg(stored), .. })
-            if reg == stored =>
-         {
-            (None, at - 1)
-         },
-         // `expiry` only passes stores of a register holding zero.
-         (Some(Op::Branch(_)), Op::Store { .. }) if straight(&steps[..at - 1]) => {
-            (Some(steps[at - 1].at), at)
-         },
-         _ => return None,
-      }
-   } else {
-      match (steps[at].op, entry_zero) {
-         (Op::Store { value: Value::Reg(stored), .. }, Some((zreg, site)))
-            if zreg == stored =>
-         {
-            (Some(site), at)
-         },
-         _ => return None,
-      }
+   let (site, start) = match proof {
+      ZeroProof::Proven => {
+         match (at.checked_sub(1).map(|before| steps[before].op), steps[at].op) {
+            (_, Op::Store { value: Value::Imm(0), .. }) => (None, at),
+            (_, Op::Store { value: Value::Reg(stored), .. })
+               if ctx.zero == Some(stored) =>
+            {
+               (None, at)
+            },
+            (Some(Op::Imm { reg, value: 0 }), Op::Store { value: Value::Reg(stored), .. })
+               if reg == stored =>
+            {
+               (None, at - 1)
+            },
+            // `expiry` only passes stores of a register holding zero.
+            (Some(Op::Branch(_)), Op::Store { .. }) if straight(&steps[..at - 1]) => {
+               (Some(steps[at - 1].at), at)
+            },
+            _ => return None,
+         }
+      },
+      ZeroProof::EntryZero => {
+         match (steps[at].op, ctx.entry_zero) {
+            (Op::Store { value: Value::Reg(stored), .. }, Some((zreg, site)))
+               if zreg == stored =>
+            {
+               (Some(site), at)
+            },
+            _ => return None,
+         }
+      },
    };
    let after = steps.get(at + 1..)?;
    let ret = after.iter().position(|step| step.op == Op::Ret)?;
    let body = match after[..ret] {
-      ref slice if frame > 0 && slice.last().is_some_and(|s| ix.image.read(s.at, 1) == Some(&[0x5D][..])) => {
+      ref slice
+         if ctx.frame > 0
+            && slice.last().is_some_and(|s| ctx.ix.image.read(s.at, 1) == Some(&[0x5D][..])) =>
+      {
          &slice[..slice.len() - 1]
       },
       ref slice => slice,
    };
    let moves_slot = body
       .iter()
-      .all(|step| matches!(step.op, Op::Move { dst: 0, src } if src == slot));
+      .all(|step| matches!(step.op, Op::Move { dst: 0, src } if src == ctx.slot));
    if body.len() > 1 || !moves_slot {
       return None;
    }
-   let site = if frame > 0 && site.is_none() {
-      Some(steps[frame - 1].at + usize::from(steps[frame - 1].len))
+   let site = if ctx.frame > 0 && site.is_none() {
+      Some(steps[ctx.frame - 1].at + usize::from(steps[ctx.frame - 1].len))
    } else {
       site
    };
